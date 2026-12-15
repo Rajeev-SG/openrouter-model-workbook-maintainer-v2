@@ -11,13 +11,18 @@ on:
       - 'docs/**'
       - '*.md'
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
+  check:
+    name: Check
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
@@ -28,27 +33,56 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 10.32.1
 
       - name: Set up Node
         uses: actions/setup-node@v6
         with:
           node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: site/pnpm-lock.yaml
 
-      - name: Bootstrap
-        run: make bootstrap
+      - name: Resolve pnpm store
+        id: pnpm-store
+        run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore uv Python
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/uv/python
+          key: ${{ runner.os }}-uv-python-3.13
+
+      - name: Restore site dependencies
+        id: site-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.pnpm-store.outputs.path }}
+            site/node_modules
+          key: ${{ runner.os }}-pnpm-site-${{ hashFiles('site/pnpm-lock.yaml') }}
+
+      - name: Install dependencies
+        run: |
+          mkdir -p out .cache_model_workbook data/latest site/public/data/latest site/public/downloads
+          [ -f .env ] || cp .env.example .env
+          uv python install 3.13
+          uv sync --python 3.13 --group dev
+          if [ "${{ steps.site-deps.outputs.cache-hit }}" != "true" ]; then
+            pnpm --dir site install --frozen-lockfile
+          fi
 
       - name: Validate
-        run: make validate
+        run: |
+          uv run --python 3.13 python -m compileall -q src regenerate_model_workbook.py
+          pnpm --dir site lint
 
       - name: Test
-        run: make test
+        run: uv run --python 3.13 python -m pytest
 
       - name: Frontend build
         run: pnpm --dir site build
